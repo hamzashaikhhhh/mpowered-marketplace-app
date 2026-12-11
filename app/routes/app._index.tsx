@@ -1,312 +1,307 @@
 import { useState } from "react";
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { useLoaderData, useSubmit, useNavigation } from "react-router";
+import type { LoaderFunctionArgs } from "react-router";
+import { useLoaderData, useRevalidator } from "react-router";
+import { useAppBridge } from "@shopify/app-bridge-react";
 import {
+  AppProvider,
   Page,
   Layout,
   Card,
   Text,
   BlockStack,
-  InlineGrid,
+  InlineStack,
   Select,
   TextField,
   Button,
   Banner,
-  DataTable,
   Badge,
   Divider,
-  InlineStack,
-  Box,
 } from "@shopify/polaris";
+import enTranslations from "@shopify/polaris/locales/en.json";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
+  const { session } = await authenticate.admin(request);
 
-  const rules = await prisma.courierRule.findMany({
-    orderBy: { createdAt: "desc" },
-  });
-
-  return { rules };
-};
-
-export const action = async ({ request }: ActionFunctionArgs) => {
-  await authenticate.admin(request);
-  const formData = await request.formData();
-  const intent = formData.get("intent");
-
-  if (intent === "create_rule") {
-    const conditionType = String(formData.get("conditionType") || "weight");
-    const operator = String(formData.get("operator") || "greater_than");
-    const conditionValue = String(formData.get("conditionValue") || "");
-    const courier = String(formData.get("courier") || "LEOPARDS");
-
-    let ruleCondition = `${conditionType}_${operator}:${conditionValue}`;
-
-    await prisma.courierRule.create({
-      data: {
-        condition: ruleCondition,
-        courier: courier,
-      },
-    });
-
-    return { success: true };
-  }
-
-  if (intent === "delete_rule") {
-    const ruleId = String(formData.get("ruleId"));
-    await prisma.courierRule.delete({
-      where: { id: ruleId },
-    });
-    return { success: true };
-  }
-
-  return null;
-};
-
-export default function Dashboard() {
-  const { rules } = useLoaderData<typeof loader>();
-  const submit = useSubmit();
-  const navigation = useNavigation();
-  const isSubmitting = navigation.state === "submitting";
-
-  // Dynamic Rule Builder State
-  const [conditionType, setConditionType] = useState("weight");
-  const [operator, setOperator] = useState("greater_than");
-  const [conditionValue, setConditionValue] = useState("1");
-  const [selectedCourier, setSelectedCourier] = useState("LEOPARDS");
-
-  const conditionTypeOptions = [
-    { label: "Parcel Weight (kg)", value: "weight" },
-    { label: "Destination City", value: "city" },
-    { label: "Payment Gateway", value: "payment_method" },
-    { label: "Order Total (PKR)", value: "order_total" },
-  ];
-
-  const getOperatorOptions = () => {
-    switch (conditionType) {
-      case "weight":
-      case "order_total":
-        return [
-          { label: "Greater than (>)", value: "greater_than" },
-          { label: "Less than (<)", value: "less_than" },
-          { label: "Equals (=)", value: "equals" },
-        ];
-      case "city":
-        return [
-          { label: "Equals (Exact Match)", value: "equals" },
-          { label: "Contains", value: "contains" },
-          { label: "Does not equal", value: "not_equals" },
-        ];
-      case "payment_method":
-        return [{ label: "Is", value: "is" }];
-      default:
-        return [{ label: "Equals", value: "equals" }];
-    }
-  };
-
-  const handleConditionTypeChange = (value: string) => {
-    setConditionType(value);
-    if (value === "weight") {
-      setOperator("greater_than");
-      setConditionValue("1");
-    } else if (value === "city") {
-      setOperator("equals");
-      setConditionValue("Karachi");
-    } else if (value === "payment_method") {
-      setOperator("is");
-      setConditionValue("COD");
-    } else if (value === "order_total") {
-      setOperator("greater_than");
-      setConditionValue("5000");
-    }
-  };
-
-  const handleSaveRule = () => {
-    const formData = new FormData();
-    formData.append("intent", "create_rule");
-    formData.append("conditionType", conditionType);
-    formData.append("operator", operator);
-    formData.append("conditionValue", conditionValue);
-    formData.append("courier", selectedCourier);
-    submit(formData, { method: "post" });
-  };
-
-  const handleDeleteRule = (id: string) => {
-    const formData = new FormData();
-    formData.append("intent", "delete_rule");
-    formData.append("ruleId", id);
-    submit(formData, { method: "post" });
-  };
-
-  const courierOptions = [
-    { label: "Leopards Courier", value: "LEOPARDS" },
-    { label: "Trax Logistics", value: "TRAX" },
-    { label: "PostEx", value: "POSTEX" },
-    { label: "Call Courier", value: "CALL_COURIER" },
-    { label: "TCS Express", value: "TCS" },
-  ];
-
-  const ruleRows = rules.map((r: any) => [
-    r.condition.replace(/_/g, " ").replace(":", " ➔ "),
-    <Badge tone="info" key={r.id}>
-      {r.courier}
-    </Badge>,
-    <Button
-      variant="plain"
-      tone="critical"
-      onClick={() => handleDeleteRule(r.id)}
-      key={`btn-${r.id}`}
-    >
-      Delete
-    </Button>,
+  const [rules, settings] = await Promise.all([
+    prisma.courierRule.findMany({ orderBy: { createdAt: "desc" } }),
+    prisma.courierSettings.findUnique({ where: { shop: session.shop } }),
   ]);
 
+  const configuredCouriers = [
+    settings?.leopardsApiKey ? "Leopards" : null,
+    settings?.traxApiKey ? "Trax" : null,
+    settings?.postexToken ? "PostEx" : null,
+    settings?.callCourierCode ? "Call Courier" : null,
+  ].filter(Boolean) as string[];
+
+  return { rules, configuredCouriers };
+};
+
+export default function RuleEngineIndex() {
+  const { rules, configuredCouriers } = useLoaderData<typeof loader>();
+  const revalidator = useRevalidator();
+  const shopify = useAppBridge();
+
+  const [trigger, setTrigger] = useState("Parcel Weight (kg)");
+  const [operator, setOperator] = useState("Greater than (>)");
+  const [value, setValue] = useState("1");
+  const [courier, setCourier] = useState("Leopards Courier");
+  const [isSaving, setIsSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{
+    tone: "success" | "critical";
+    message: string;
+  } | null>(null);
+
+  const handleAddRule = async () => {
+    setIsSaving(true);
+    setBanner(null);
+
+    try {
+      const token = await shopify.idToken();
+      const response = await fetch("/app/rules/save", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          intent: "create",
+          trigger,
+          operator,
+          value,
+          courier,
+        }),
+      });
+
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.ok) {
+        throw new Error(
+          result?.error || `Failed to save rule (${response.status})`
+        );
+      }
+
+      setBanner({
+        tone: "success",
+        message: `Added routing rule: ${result.rule.condition} → ${result.rule.courier}`,
+      });
+      revalidator.revalidate();
+    } catch (err) {
+      setBanner({
+        tone: "critical",
+        message: err instanceof Error ? err.message : "Could not add rule.",
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    setDeletingId(id);
+    setBanner(null);
+
+    try {
+      const token = await shopify.idToken();
+      const response = await fetch("/app/rules/save", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          intent: "delete",
+          id,
+        }),
+      });
+
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.ok) {
+        throw new Error(
+          result?.error || `Failed to delete rule (${response.status})`
+        );
+      }
+
+      setBanner({
+        tone: "success",
+        message: "Routing rule removed.",
+      });
+      revalidator.revalidate();
+    } catch (err) {
+      setBanner({
+        tone: "critical",
+        message: err instanceof Error ? err.message : "Could not delete rule.",
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   return (
-    <Page title="Multi-Courier Dispatch & Automation Engine">
-      <BlockStack gap="500">
-        <Banner title="Multi-Courier Routing Active" tone="success">
-          <p>
-            Orders are automatically evaluated against active rules below. If an order matches a condition, it routes to the assigned courier API.
-          </p>
-        </Banner>
+    <AppProvider i18n={enTranslations}>
+      <Page title="Multi-Courier Dispatch & Automation Engine">
+        <BlockStack gap="400">
+          {banner && <Banner tone={banner.tone}>{banner.message}</Banner>}
 
-        <Layout>
-          {/* Left Column: Rule Builder */}
-          <Layout.Section>
-            <Card>
+          <Banner title="Multi-Courier Routing Active (PKR)" tone="success">
+            Orders are evaluated top-to-bottom against saved rules. If no rule
+            matches, Leopards Courier is used as fallback.
+          </Banner>
+
+          <Layout>
+            <Layout.Section>
               <BlockStack gap="400">
-                <Text as="h2" variant="headingMd">
-                  Create Dynamic Routing Rule
-                </Text>
-                <Text as="p" variant="bodySm" tone="subdued">
-                  Define automated routing triggers based on parcel weight, destination city, or payment method.
-                </Text>
-                <Divider />
+                <Card>
+                  <BlockStack gap="400">
+                    <Text as="h2" variant="headingMd">
+                      Create Dynamic Routing Rule
+                    </Text>
 
-                <InlineGrid columns={{ xs: 1, md: 3 }} gap="300">
-                  <Select
-                    label="If (Condition Trigger)"
-                    options={conditionTypeOptions}
-                    value={conditionType}
-                    onChange={handleConditionTypeChange}
-                  />
+                    <InlineStack gap="300" wrap>
+                      <Select
+                        label="If (Condition Trigger)"
+                        options={[
+                          { label: "Parcel Weight (kg)", value: "Parcel Weight (kg)" },
+                          { label: "Destination City", value: "Destination City" },
+                          { label: "Order Amount (PKR)", value: "Order Amount (PKR)" },
+                          { label: "Payment Method (COD)", value: "Payment Method (COD)" },
+                        ]}
+                        value={trigger}
+                        onChange={setTrigger}
+                      />
 
-                  <Select
-                    label="Operator"
-                    options={getOperatorOptions()}
-                    value={operator}
-                    onChange={setOperator}
-                  />
+                      <Select
+                        label="Operator"
+                        options={[
+                          { label: "Greater than (>)", value: "Greater than (>)" },
+                          { label: "Less than (<)", value: "Less than (<)" },
+                          { label: "Equals (=)", value: "Equals (=)" },
+                        ]}
+                        value={operator}
+                        onChange={setOperator}
+                      />
 
-                  {conditionType === "payment_method" ? (
+                      <TextField
+                        label="Value"
+                        value={value}
+                        onChange={setValue}
+                        placeholder="e.g. 1, Karachi, 2500, COD"
+                        autoComplete="off"
+                      />
+                    </InlineStack>
+
                     <Select
-                      label="Value"
+                      label="Then Route To Courier"
                       options={[
-                        { label: "Cash on Delivery (COD)", value: "COD" },
-                        { label: "Prepaid / Bank Transfer", value: "PREPAID" },
+                        { label: "Leopards Courier", value: "Leopards Courier" },
+                        { label: "Trax Logistics", value: "Trax Logistics" },
+                        { label: "PostEx", value: "PostEx" },
+                        { label: "Call Courier", value: "Call Courier" },
                       ]}
-                      value={conditionValue}
-                      onChange={setConditionValue}
+                      value={courier}
+                      onChange={setCourier}
                     />
-                  ) : (
-                    <TextField
-                      label="Value"
-                      type={conditionType === "weight" || conditionType === "order_total" ? "number" : "text"}
-                      value={conditionValue}
-                      onChange={setConditionValue}
-                      autoComplete="off"
-                      placeholder={conditionType === "city" ? "e.g. Lahore, Karachi" : "Value"}
-                    />
-                  )}
-                </InlineGrid>
 
-                <InlineGrid columns={{ xs: 1, md: 2 }} gap="300">
-                  <Select
-                    label="Then Route To Courier"
-                    options={courierOptions}
-                    value={selectedCourier}
-                    onChange={setSelectedCourier}
-                  />
-                  <Box paddingBlockStart="400">
                     <Button
                       variant="primary"
-                      onClick={handleSaveRule}
-                      loading={isSubmitting}
-                      fullWidth
+                      loading={isSaving}
+                      onClick={handleAddRule}
                     >
                       Add Routing Rule
                     </Button>
-                  </Box>
-                </InlineGrid>
-              </BlockStack>
-            </Card>
+                  </BlockStack>
+                </Card>
 
-            <Box paddingBlockStart="400">
-              <Card>
-                <BlockStack gap="400">
-                  <Text as="h2" variant="headingMd">
-                    Active Routing Rules Matrix
-                  </Text>
-                  {rules.length === 0 ? (
-                    <Text as="p" tone="subdued">
-                      No routing rules configured yet. Default fallback courier will be used.
+                <Card>
+                  <BlockStack gap="300">
+                    <Text as="h2" variant="headingMd">
+                      Active Routing Rules Matrix ({rules.length})
                     </Text>
-                  ) : (
-                    <DataTable
-                      columnContentTypes={["text", "text", "numeric"]}
-                      headings={["Trigger Condition", "Assigned Courier", "Action"]}
-                      rows={ruleRows}
-                    />
-                  )}
-                </BlockStack>
-              </Card>
-            </Box>
-          </Layout.Section>
+                    <Divider />
+                    {rules.length === 0 ? (
+                      <Text as="p" tone="subdued">
+                        No routing rules configured yet. Default fallback courier
+                        (Leopards Courier) will be used.
+                      </Text>
+                    ) : (
+                      <BlockStack gap="300">
+                        {rules.map((rule) => (
+                          <InlineStack
+                            key={rule.id}
+                            align="space-between"
+                            blockAlign="center"
+                            wrap
+                          >
+                            <InlineStack gap="200" blockAlign="center" wrap>
+                              <Text as="span" fontWeight="medium">
+                                {rule.condition}
+                              </Text>
+                              <Text as="span" tone="subdued">
+                                →
+                              </Text>
+                              <Badge tone="info">{rule.courier}</Badge>
+                            </InlineStack>
+                            <Button
+                              size="micro"
+                              tone="critical"
+                              loading={deletingId === rule.id}
+                              onClick={() => handleDeleteRule(rule.id)}
+                            >
+                              Delete
+                            </Button>
+                          </InlineStack>
+                        ))}
+                      </BlockStack>
+                    )}
+                  </BlockStack>
+                </Card>
+              </BlockStack>
+            </Layout.Section>
 
-          {/* Right Column: Quick Status & Engine Info */}
-          <Layout.Section variant="oneThird">
-            <BlockStack gap="400">
-              <Card>
-                <BlockStack gap="300">
-                  <Text as="h2" variant="headingSm">
-                    Integrated Couriers
-                  </Text>
-                  <InlineStack gap="200" wrap>
-                    <Badge tone="success">Leopards</Badge>
-                    <Badge tone="info">Trax</Badge>
-                    <Badge tone="info">PostEx</Badge>
-                    <Badge tone="info">Call Courier</Badge>
-                    <Badge tone="warning">TCS</Badge>
-                  </InlineStack>
-                  <Divider />
-                  <Text as="p" variant="bodySm" tone="subdued">
-                    Configure your merchant API keys and pickup addresses in the Courier Settings tab to enable live booking.
-                  </Text>
-                </BlockStack>
-              </Card>
+            <Layout.Section variant="oneThird">
+              <BlockStack gap="400">
+                <Card>
+                  <BlockStack gap="300">
+                    <Text as="h2" variant="headingMd">
+                      Integrated Couriers
+                    </Text>
+                    <InlineStack gap="200" wrap>
+                      <Badge tone={configuredCouriers.includes("Leopards") ? "success" : "info"}>
+                        Leopards
+                      </Badge>
+                      <Badge tone={configuredCouriers.includes("Trax") ? "success" : "info"}>
+                        Trax
+                      </Badge>
+                      <Badge tone={configuredCouriers.includes("PostEx") ? "success" : "info"}>
+                        PostEx
+                      </Badge>
+                      <Badge tone={configuredCouriers.includes("Call Courier") ? "success" : "info"}>
+                        Call Courier
+                      </Badge>
+                    </InlineStack>
+                    <Text as="p" tone="subdued">
+                      Configure merchant credentials in Courier Settings to
+                      enable dispatch booking.
+                    </Text>
+                  </BlockStack>
+                </Card>
 
-              <Card>
-                <BlockStack gap="200">
-                  <Text as="h2" variant="headingSm">
-                    NDR & WhatsApp Status
-                  </Text>
-                  <Text as="p" variant="bodySm">
-                    • City Name Matcher: <strong>Active</strong>
-                  </Text>
-                  <Text as="p" variant="bodySm">
-                    • Phone Normalization (923xx): <strong>Enabled</strong>
-                  </Text>
-                  <Text as="p" variant="bodySm">
-                    • WhatsApp Utility Rate Check: <strong>Active</strong>
-                  </Text>
-                </BlockStack>
-              </Card>
-            </BlockStack>
-          </Layout.Section>
-        </Layout>
-      </BlockStack>
-    </Page>
+                <Card>
+                  <BlockStack gap="200">
+                    <Text as="h2" variant="headingMd">
+                      Pakistan Dispatch Specs
+                    </Text>
+                    <Text as="p" variant="bodySm">• Currency: PKR (Pakistani Rupee)</Text>
+                    <Text as="p" variant="bodySm">• Phone Format: 923xx Normalized</Text>
+                    <Text as="p" variant="bodySm">• City & COD Rule Matching: Active</Text>
+                  </BlockStack>
+                </Card>
+              </BlockStack>
+            </Layout.Section>
+          </Layout>
+        </BlockStack>
+      </Page>
+    </AppProvider>
   );
 }

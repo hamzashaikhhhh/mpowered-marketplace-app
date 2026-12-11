@@ -36,6 +36,9 @@ if (host === "localhost") {
 }
 
 export default defineConfig({
+  resolve: {
+    dedupe: ["react", "react-dom", "react-router"],
+  },
   server: {
     allowedHosts: [host],
     cors: {

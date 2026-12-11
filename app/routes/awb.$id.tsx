@@ -1,153 +1,395 @@
 import type { LoaderFunctionArgs } from "react-router";
-import { useLoaderData } from "react-router";
-import { supabase } from "../supabase.server";
+import { useLoaderData, useNavigate } from "react-router";
+import {
+  AppProvider,
+  Page,
+  Card,
+  Text,
+  BlockStack,
+  InlineStack,
+  Button,
+} from "@shopify/polaris";
+import enTranslations from "@shopify/polaris/locales/en.json";
+import { authenticate } from "../shopify.server";
 
-export const loader = async ({ params }: LoaderFunctionArgs) => {
-  const { id } = params;
-  
-  const { data: shipment } = await supabase
-    .from("shipments")
-    .select("*")
-    .eq("id", id)
-    .single();
+const SHIPPER_ACC_NO = "568850";
+const SHIPPER_ACC_NAME = "HYDPETS.PK";
+const SHIPPER_CONTACT = "923002754207";
+const BUSINESS_ADDRESS =
+  "SM Residency Shop #4, Near Memon Nimco, Main Naseem Nagar Road, Qasimabad, Hyderabad";
 
-  if (!shipment) {
-    throw new Response("Shipment Not Found", { status: 404 });
+function normalizePkPhone(raw: string): string {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.startsWith("923") && digits.length === 12) return digits;
+  if (digits.startsWith("03") && digits.length === 11) return "92" + digits.slice(1);
+  if (digits.startsWith("3") && digits.length === 10) return "92" + digits;
+  return raw || "N/A";
+}
+
+function formatPkr(amount: number): string {
+  return `PKR ${Math.round(amount).toLocaleString("en-PK")}`;
+}
+
+function formatDateYmd(isoDate: string): string {
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) {
+    return new Date().toISOString().slice(0, 10);
+  }
+  return parsed.toISOString().slice(0, 10);
+}
+
+export const loader = async ({ request, params }: LoaderFunctionArgs) => {
+  const { admin } = await authenticate.admin(request);
+  const rawId = decodeURIComponent(params.id || "");
+  const gid = rawId.startsWith("gid://")
+    ? rawId
+    : `gid://shopify/Order/${rawId}`;
+
+  const response = await admin.graphql(
+    `#graphql
+      query GetOrderLabel($id: ID!) {
+        order(id: $id) {
+          id
+          name
+          createdAt
+          tags
+          note
+          displayFinancialStatus
+          totalWeight
+          totalPriceSet {
+            shopMoney {
+              amount
+            }
+          }
+          shippingAddress {
+            name
+            address1
+            city
+            phone
+          }
+          lineItems(first: 10) {
+            edges {
+              node {
+                title
+                quantity
+              }
+            }
+          }
+        }
+      }
+    `,
+    { variables: { id: gid } }
+  );
+
+  const json = (await response.json()) as {
+    data?: {
+      order?: {
+        id: string;
+        name: string;
+        createdAt: string;
+        tags: string[];
+        note?: string | null;
+        displayFinancialStatus: string;
+        totalWeight: number | null;
+        totalPriceSet: { shopMoney: { amount: string } };
+        shippingAddress: {
+          name?: string | null;
+          address1?: string | null;
+          city?: string | null;
+          phone?: string | null;
+        } | null;
+        lineItems?: {
+          edges: Array<{
+            node: {
+              title: string;
+              quantity: number;
+            };
+          }>;
+        } | null;
+      } | null;
+    };
+  };
+
+  const order = json.data?.order;
+  if (!order) {
+    return { notFound: true as const };
   }
 
-  return { shipment };
+  const bookedTag = (order.tags || []).find((t) => t.startsWith("Booked:")) || "";
+  const [, courier = "Leopards Courier", awb = "UNBOOKED"] = bookedTag.split(":");
+  const amountNum = parseFloat(order.totalPriceSet?.shopMoney?.amount || "0");
+  const isCod = order.displayFinancialStatus !== "PAID";
+
+  const lineItems = order.lineItems?.edges || [];
+  const totalPieces = lineItems.reduce(
+    (sum, edge) => sum + Number(edge.node.quantity || 1),
+    0
+  );
+  const piecesCount = totalPieces > 0 ? totalPieces : 1;
+
+  const itemsSummary =
+    lineItems.map((e) => `${e.node.title} ×${e.node.quantity}`).join(", ") ||
+    "Standard Parcel";
+
+  const specialInstructions = order.note?.trim()
+    ? `${order.note.trim()} — ${itemsSummary}`
+    : itemsSummary;
+
+  const bookDate = formatDateYmd(order.createdAt);
+  const printDate = new Date().toISOString().slice(0, 10);
+
+  return {
+    notFound: false as const,
+    label: {
+      orderName: order.name,
+      awb,
+      courier,
+      bookDate,
+      printDate,
+      piecesDisplay: `${piecesCount} PCS (1/1)`,
+      customerName: order.shippingAddress?.name || "Customer",
+      address: order.shippingAddress?.address1 || "Address on file",
+      city: order.shippingAddress?.city || "Hyderabad",
+      phone: normalizePkPhone(order.shippingAddress?.phone || ""),
+      amountPkr: formatPkr(amountNum),
+      paymentType: isCod ? "COD AMOUNT" : "PREPAID",
+      weightKg: ((Number(order.totalWeight || 500)) / 1000).toFixed(2),
+      shipperAccDisplay: `${SHIPPER_ACC_NO} / ${SHIPPER_ACC_NAME}`,
+      shipperContact: SHIPPER_CONTACT,
+      businessAddress: BUSINESS_ADDRESS,
+      specialInstructions,
+    },
+  };
 };
 
-export default function PrintAWB() {
-  const { shipment } = useLoaderData<typeof loader>();
+export default function HorizontalLabelPage() {
+  const data = useLoaderData<typeof loader>();
+  const navigate = useNavigate();
 
-  // If the API failed with dummy keys, show a placeholder so the barcode renders
-  const displayTracking = shipment.tracking_number === "PENDING" ? "LEO123456789" : shipment.tracking_number;
-  const barcodeUrl = `https://barcode.tec-it.com/barcode.ashx?data=${displayTracking}&code=Code128&translate-esc=on`;
-  
-  const courierLogo = "https://upload.wikimedia.org/wikipedia/en/thumb/5/52/Leopards_Courier_logo.png/320px-Leopards_Courier_logo.png";
+  if (data.notFound) {
+    return (
+      <AppProvider i18n={enTranslations}>
+        <Page title="Shipping AWB Label">
+          <Card>
+            <Text as="p">Order not found for label printing.</Text>
+          </Card>
+        </Page>
+      </AppProvider>
+    );
+  }
 
-  // Dynamic Service Type Logic
-  let serviceType = "ECONOMY";
-  const courierStr = (shipment.assigned_courier || "").toUpperCase();
-  if (courierStr.includes("OVERLAND")) serviceType = "OVERLAND";
-  else if (courierStr.includes("OVERNIGHT")) serviceType = "OVERNIGHT";
+  const { label } = data;
 
   return (
-    <div className="awb-print-container">
-      <style>{`
-        @media print {
-          @page { size: A4; margin: 0.4in; }
-          body { 
-            margin: 0; 
-            padding: 0; 
-            background-color: white; 
-            -webkit-print-color-adjust: exact; 
+    <AppProvider i18n={enTranslations}>
+      <Page
+        title={`AWB Label — ${label.orderName}`}
+        backAction={{ content: "Bookings", onAction: () => navigate("/app/bookings") }}
+        primaryAction={{
+          content: "Print AWB",
+          onAction: () => window.print(),
+        }}
+      >
+        <style>{`
+          @page {
+            size: 6in 4in;
+            margin: 0.15in;
           }
-          .awb-print-container { 
-            page-break-after: avoid;
-            page-break-inside: avoid;
-            margin: 0 auto;
+          @media print {
+            body * {
+              visibility: hidden;
+            }
+            #awb-horizontal-label, #awb-horizontal-label * {
+              visibility: visible;
+            }
+            #awb-horizontal-label {
+              position: fixed;
+              left: 0;
+              top: 0;
+              width: 5.7in;
+              height: 3.7in;
+              margin: 0;
+              box-shadow: none;
+            }
           }
-        }
-        
-        body { 
-          background-color: #525659; 
-          display: flex; 
-          justify-content: center; 
-          padding-top: 20px; 
-          margin: 0; 
-        }
-        
-        .awb-print-container {
-          width: 7.2in;
-          height: 3.4in; /* Exact height to fit 3 labels on an A4 sheet */
-          background-color: white;
-          border: 2px solid black;
-          box-sizing: border-box;
-          font-family: Arial, sans-serif;
-          color: black;
-          overflow: hidden;
-          position: relative;
-        }
+        `}</style>
 
-        .flex { display: flex; }
-        .w-label { width: 75px; display: inline-block; }
-        .text-xs { font-size: 10px; line-height: 1.5; }
-        .text-sm { font-size: 12px; }
-        .text-md { font-size: 16px; }
-        .font-bold { font-weight: bold; }
-        .border-bottom { border-bottom: 2px solid black; }
-        .border-right { border-right: 2px solid black; }
-      `}</style>
+        <BlockStack gap="400">
+          <div
+            id="awb-horizontal-label"
+            style={{
+              width: "100%",
+              maxWidth: "780px",
+              border: "2px solid #1a1a1a",
+              borderRadius: "8px",
+              backgroundColor: "#ffffff",
+              overflow: "hidden",
+            }}
+          >
+            {/* Top Horizontal Section: Left AWB & Dates + Right Consignee & PKR */}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1.1fr 1.3fr",
+                borderBottom: "1.5px solid #1a1a1a",
+              }}
+            >
+              {/* Left Side: Courier, Order ID, AWB, Dates, Pieces, Weight & Destination City */}
+              <div
+                style={{
+                  padding: "12px 16px",
+                  borderRight: "2px dashed #444",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                }}
+              >
+                <InlineStack align="space-between" blockAlign="center">
+                  <Text as="span" variant="headingMd" fontWeight="bold">
+                    {label.courier}
+                  </Text>
+                  <span
+                    style={{
+                      padding: "2px 8px",
+                      border: "1.5px solid #1a1a1a",
+                      borderRadius: "4px",
+                      fontWeight: 700,
+                      fontSize: "13px",
+                    }}
+                  >
+                    Order ID: {label.orderName}
+                  </span>
+                </InlineStack>
 
-      {/* Header: Logo, Service Type, Barcode */}
-      <div className="flex border-bottom" style={{ justifyContent: "space-between", alignItems: "center", padding: "8px 12px" }}>
-         <div style={{ width: "25%" }}>
-           <img src={courierLogo} alt="Logo" style={{ width: "130px", objectFit: "contain" }} />
-         </div>
-         <div style={{ width: "35%", textAlign: "center", lineHeight: "1.2" }}>
-           <div className="font-bold" style={{ fontSize: "22px", letterSpacing: "1px" }}>{serviceType}</div>
-           <div className="font-bold text-sm">COD PARCEL</div>
-         </div>
-         <div style={{ width: "40%", textAlign: "right" }}>
-           <img src={barcodeUrl} alt="Barcode" style={{ width: "100%", height: "45px", objectFit: "fill" }} />
-           <div className="font-bold" style={{ fontSize: "11px", letterSpacing: "2px", marginTop: "4px", textAlign: "center" }}>
-             {displayTracking}
-           </div>
-         </div>
-      </div>
+                <div>
+                  <Text as="p" variant="bodySm" tone="subdued">
+                    TRACKING AWB
+                  </Text>
+                  <Text as="p" variant="headingLg" fontWeight="bold">
+                    {label.awb}
+                  </Text>
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      marginTop: "6px",
+                      height: "28px",
+                      backgroundImage:
+                        "repeating-linear-gradient(90deg, #111 0px, #111 2px, transparent 2px, transparent 5px, #111 5px, #111 6px, transparent 6px, transparent 9px)",
+                      borderRadius: "2px",
+                    }}
+                  />
+                </div>
 
-      {/* Main Details Section */}
-      <div className="flex border-bottom" style={{ height: "115px" }}>
-         
-         {/* Left Col: Finances & Routing */}
-         <div className="border-right" style={{ width: "38%", padding: "8px 12px" }}>
-            <div className="flex font-bold" style={{ justifyContent: "space-between", marginBottom: "8px" }}>
-               <span className="text-sm">COD AMOUNT:</span>
-               <span className="text-md">PKR 0.00</span>
+                <InlineStack gap="300" wrap>
+                  <Text as="span" variant="bodySm">
+                    <strong>Book Date:</strong> {label.bookDate}
+                  </Text>
+                  <Text as="span" variant="bodySm">
+                    <strong>Print Date:</strong> {label.printDate}
+                  </Text>
+                </InlineStack>
+
+                <InlineStack align="space-between" wrap>
+                  <Text as="span" variant="bodySm" fontWeight="bold">
+                    DESTINATION: {label.city.toUpperCase()}
+                  </Text>
+                  <Text as="span" variant="bodySm" fontWeight="semibold">
+                    {label.piecesDisplay} • {label.weightKg} kg
+                  </Text>
+                </InlineStack>
+              </div>
+
+              {/* Right Side: Consignee Details & PKR Amount */}
+              <div
+                style={{
+                  padding: "12px 16px",
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                  gap: "10px",
+                }}
+              >
+                <BlockStack gap="100">
+                  <Text as="p" variant="bodySm" tone="subdued">
+                    CONSIGNEE
+                  </Text>
+                  <Text as="p" variant="headingMd" fontWeight="bold">
+                    {label.customerName}
+                  </Text>
+                  <Text as="p" variant="bodySm">
+                    {label.address}
+                  </Text>
+                  <InlineStack gap="300" wrap>
+                    <Text as="span" variant="bodyMd" fontWeight="bold">
+                      {label.city}
+                    </Text>
+                    <Text as="span" variant="bodyMd" fontWeight="semibold">
+                      • {label.phone}
+                    </Text>
+                  </InlineStack>
+                </BlockStack>
+
+                <div
+                  style={{
+                    borderTop: "1.5px solid #1a1a1a",
+                    paddingTop: "8px",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "baseline",
+                  }}
+                >
+                  <Text as="span" variant="bodySm" fontWeight="bold">
+                    {label.paymentType}
+                  </Text>
+                  <Text as="span" variant="headingLg" fontWeight="bold">
+                    {label.amountPkr}
+                  </Text>
+                </div>
+              </div>
             </div>
-            <div className="text-xs flex"><span className="font-bold w-label">Order ID:</span><span>{shipment.order_number}</span></div>
-            <div className="text-xs flex"><span className="font-bold w-label">Weight:</span><span>{shipment.weight_kg} KG</span></div>
-            <div className="text-xs flex"><span className="font-bold w-label">Pieces:</span><span>1 PCS</span></div>
-            <div className="text-xs flex"><span className="font-bold w-label">Origin:</span><span>HYDERABAD</span></div>
-         </div>
 
-         {/* Right Col: Customer Details */}
-         <div style={{ width: "62%", padding: "8px 12px" }}>
-            <div className="text-xs flex"><span className="font-bold w-label">Consignee:</span><span className="font-bold text-sm">{shipment.customer_name}</span></div>
-            <div className="text-xs flex"><span className="font-bold w-label">Contact:</span><span>{shipment.customer_phone}</span></div>
-            <div className="text-xs flex"><span className="font-bold w-label">Destination:</span><span className="font-bold text-md">CITY</span></div>
-            <div className="text-xs flex" style={{ marginTop: "6px" }}>
-              <span className="font-bold w-label">Address:</span>
-              <span style={{ flex: 1 }}>[Pending DB Sync]</span>
+            {/* Bottom Strip: Left (Shipper AC / Name + Special Instructions) + Right (Shipper Contact + Business Address) */}
+            <div
+              style={{
+                padding: "10px 16px",
+                backgroundColor: "#fafafa",
+                display: "grid",
+                gridTemplateColumns: "1fr 1.35fr",
+                gap: "14px",
+                alignItems: "start",
+              }}
+            >
+              <BlockStack gap="050">
+                <Text as="p" variant="bodySm">
+                  <strong>Shipper AC / Name:</strong> {label.shipperAccDisplay}
+                </Text>
+                <Text as="p" variant="bodySm">
+                  <strong>Special Instructions:</strong> {label.specialInstructions}
+                </Text>
+              </BlockStack>
+
+              <BlockStack gap="050">
+                <Text as="p" variant="bodySm">
+                  <strong>Shipper Contact:</strong> {label.shipperContact}
+                </Text>
+                <Text as="p" variant="bodySm">
+                  <strong>Business Address:</strong> {label.businessAddress}
+                </Text>
+              </BlockStack>
             </div>
-         </div>
-      </div>
+          </div>
 
-      {/* Shipper & Return Info */}
-      <div className="flex text-xs border-bottom">
-         <div className="border-right" style={{ width: "50%", padding: "6px 12px" }}>
-           <span className="font-bold">Shipper:</span> Store Name (0000000000)
-         </div>
-         <div style={{ width: "50%", padding: "6px 12px" }}>
-           <span className="font-bold">Return Addr:</span> Store Return Address Here
-         </div>
-      </div>
-
-      {/* Instructions & Footer */}
-      <div style={{ padding: "6px 12px", backgroundColor: "#fdfdfd" }}>
-         <div className="text-xs">
-           <span className="font-bold">Special Instruction:</span> Please ensure exact change. Do not open parcel before payment is received.
-         </div>
-         <div className="flex font-bold" style={{ justifyContent: "space-between", marginTop: "10px", fontSize: "10px" }}>
-            <div>www.leopardscourier.com</div>
-            <div>WhatsApp: 0345 536 7273</div>
-            <div>UAN: 111 300 786</div>
-         </div>
-      </div>
-      
-      <script dangerouslySetInnerHTML={{ __html: 'window.onload = function() { window.print(); }' }} />
-    </div>
+          <InlineStack gap="200">
+            <Button variant="primary" onClick={() => window.print()}>
+              Print AWB
+            </Button>
+            <Button onClick={() => navigate("/app/bookings")}>
+              Back to Bookings
+            </Button>
+          </InlineStack>
+        </BlockStack>
+      </Page>
+    </AppProvider>
   );
 }
